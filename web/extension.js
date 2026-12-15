@@ -224,6 +224,7 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
                         // 發生錯誤（如網路問題或 Python 端報錯）時，保持原樣不變
                     }
                 });
+                btn.label = btn.name;   // 畫面顯示的文字（沒有 label 時按鈕會直接顯示 name）
                 btn.name = "refresh_btn";
                 btn.serialize = false;
                 btn.is_base_widget = true;
@@ -248,6 +249,7 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
             const addBatchBtn = (label, name, status) => {
                 if (this.widgets.find(w => w.name === name)) return;
                 const b = this.addWidget("button", label, null, () => setAllStatus(status));
+                b.label = label;   // 畫面顯示的文字（沒有 label 時按鈕會直接顯示 name）
                 b.name = name;
                 b.serialize = false;
                 b.is_base_widget = true;
@@ -510,6 +512,7 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
                         window.alert("Error checking/installing OpenCC: " + e);
                     }
                 });
+                btn.label = btn.name;   // 畫面顯示的文字（沒有 label 時按鈕會直接顯示 name）
                 btn.name = "install_btn";
                 btn.serialize = false;
             }
@@ -532,6 +535,174 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
             }
         };
     };
+    // ── 長篇文字彈窗 ─────────────────────────────────────────────────────────────
+    // Chrome 的 alert() 只顯示大約 20 行，多出的部分會被截掉，所以長篇說明改用自製彈窗：
+    // 半透明遮罩 + 置中視窗，內容超過視窗高度時可以捲動；按「關閉」、Esc 或點視窗外側都能關閉。
+    const showTextDialog = (title, text) => {
+        const DIALOG_ID = "flower-text-dialog";
+        document.getElementById(DIALOG_ID)?.remove();   // 同時只保留一個
+        const previousFocus = document.activeElement;    // 關閉後把鍵盤焦點還回去
+
+        // 建立元素並套用樣式的小工具
+        const make = (tag, css) => {
+            const el = document.createElement(tag);
+            el.style.cssText = css;
+            return el;
+        };
+        const BORDER = "1px solid var(--border-color, #4e4e4e)";
+        const overlay = make("div", "position:fixed;inset:0;z-index:100000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.6);");
+        const box = make("div", `display:flex;flex-direction:column;width:min(780px, 92vw);max-height:85vh;background:var(--comfy-menu-bg, #202020);color:var(--input-text, #ddd);border:${BORDER};border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.5);font-family:sans-serif;text-align:left;`);
+        const header = make("div", `padding:12px 16px;font-size:16px;font-weight:bold;border-bottom:${BORDER};`);
+        const body = make("div", "overflow-y:auto;overscroll-behavior:contain;padding:12px 16px;white-space:pre-wrap;font-size:14px;line-height:1.7;user-select:text;");
+        const footer = make("div", `padding:10px 16px;text-align:right;border-top:${BORDER};`);
+        const closeBtn = make("button", `padding:6px 20px;cursor:pointer;background:var(--comfy-input-bg, #333);color:var(--input-text, #ddd);border:${BORDER};border-radius:4px;`);
+
+        overlay.id = DIALOG_ID;
+        box.setAttribute("role", "dialog");
+        box.setAttribute("aria-modal", "true");
+        box.setAttribute("aria-label", title);
+        box.tabIndex = -1;           // 點到視窗任何地方焦點都留在彈窗內，Esc 才收得到
+        header.textContent = title;
+        body.textContent = text;     // 純文字顯示，不解析 HTML
+        body.tabIndex = 0;           // 可用方向鍵 / PageDown 捲動
+        closeBtn.type = "button";
+        closeBtn.textContent = "關閉 (Close)";
+
+        const close = () => {
+            overlay.remove();
+            previousFocus?.focus?.();
+        };
+        closeBtn.addEventListener("click", close);
+        overlay.addEventListener("pointerdown", (e) => {
+            if (e.target === overlay) close();   // 只有點到遮罩（視窗外側）才關閉
+        });
+        overlay.addEventListener("keydown", (e) => {
+            e.stopPropagation();     // 彈窗開著時，按鍵不要觸發 ComfyUI 的快捷鍵
+            if (e.key === "Escape") close();
+        });
+
+        footer.appendChild(closeBtn);
+        box.append(header, body, footer);
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+        body.focus();
+    };
+
+    // ── 節點上的「❓ 說明 (Help)」按鈕 ─────────────────────────────────────────
+    // 包住節點的 onNodeCreated：等節點自己的欄位 / 按鈕都建立完，才把說明按鈕接在最後面。
+    // 放最後面是為了不讓舊工作流程已儲存的欄位值錯位（工作流程是依欄位順序存值的）。
+    // 說明文字集中在下方的 NODE_HELP。
+    const HELP_BUTTON = "flower_help_btn";
+    const addHelpButton = (nodeType, help) => {
+        if (nodeType.__flower_help_setup_done) return;
+        nodeType.__flower_help_setup_done = true;
+
+        const onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const r = onNodeCreated?.apply(this, arguments);
+            if (this.widgets?.find(w => w.name === HELP_BUTTON)) return r;
+
+            const heightBefore = this.size[1];
+            const btn = this.addWidget("button", HELP_BUTTON, null,
+                () => showTextDialog(help.title, help.text), { serialize: false });
+            btn.label = "❓ 說明 (Help)";   // 按鈕優先顯示 label；不設的話會顯示上面的 name
+            btn.serialize = false;          // 不儲存到工作流程 JSON
+            // 標記成節點的基本欄位：Prompt Selector 重建檔案按鈕時才不會把它一起刪掉
+            btn.is_base_widget = true;
+            // 節點加高一列，避免多行文字框被壓縮
+            this.setSize([this.size[0], Math.max(this.size[1], heightBefore + 28)]);
+            return r;
+        };
+    };
+
+    // 🌸Flower Load Text From Folder「❓ 說明 (Help)」按鈕彈窗顯示的文字（純文字）。
+    // 欄位增減或行為改變時，記得同步更新這裡。
+    const LTFF_HELP_TEXT = [
+        "■ 這個節點在做什麼",
+        "從資料夾裡依序讀取 .txt 文字檔，每次執行輸出「一個檔案」或「一個分段」的文字。",
+        "常用來把長篇小說／文章逐段送給 AI 語音（TTS）朗讀。",
+        "",
+        "■ 基本使用步驟",
+        "1. 在 directory 填入存放 .txt 的資料夾路徑。",
+        "2. 按下「🔄 Refresh File List」：下方「檔案清單」會列出所有檔案（或分段），",
+        "   「檔案內容」會顯示 seed 對應的那一項，不必執行整個工作流程。",
+        "3. seed 就是清單的編號：seed = 3 就輸出清單第 3 項。",
+        "   把 seed 的「生成後控制（control after generate）」設為 increment，",
+        "   每執行一次就自動換下一項。",
+        "",
+        "■ 欄位說明",
+        "[directory]",
+        "  存放 .txt 的資料夾絕對路徑（例：D:/小說/老子）。只讀取該資料夾內副檔名為 .txt 的檔案，",
+        "  不含子資料夾。檔案請存成 UTF-8 編碼。",
+        "[filter_keyword]（篩選關鍵字）",
+        "  只保留檔名含有關鍵字的檔案（不分大小寫）。空白＝不篩選。",
+        "  「|」代表 OR、「&」代表 AND。例：A&B|C → 檔名含 A 且含 B，或是含 C。",
+        "[negativeKeyword]（排除關鍵字）",
+        "  從篩選結果中，再排除檔名符合的檔案。語法與 filter_keyword 相同。",
+        "[seed]",
+        "  要輸出第幾項，從 1 開始，對應下方清單的編號。超過總項數時會從頭循環。",
+        "[continuous_processing]（連續處理次數）",
+        "  同一項連續處理幾次，預設 1。設為 k 時：seed 1~k 輸出第 1 項、seed k+1~2k 輸出第 2 項，依此類推。",
+        "[sort_mode]（排序方式）",
+        "  字母排序：依檔名字母排列（不分大小寫）。",
+        "  自然排序：數字依大小排列，例如 file2 會排在 file10 之前。",
+        "[max_chars_per_segment]（每段字數上限）",
+        "  100 以上：啟用分段，每一段都不會超過這個字數（硬性上限）。",
+        "  小於 100（含 -1）：不分段，一個檔案就是一項，輸出整個檔案內容（此時章節相關欄位不作用）。",
+        "[split_symbols]（分段符號）",
+        "  分段時優先在這些符號「之後」切斷，預設 ,.?!;:，。？！；：",
+        "  成對括號「」『』［］【】〔〕｛｝＜＞〈〉《》（）內的文字會盡量放在同一段，不會從括號中間切開",
+        "  （除非括號本身比字數上限還長）。",
+        "[split_by_chapter]（章節分段模式，分段不會跨章）",
+        "  無：不分章，整個檔案依字數上限分段，檔名不加章名（有填特殊符號分章時，仍會依符號分章）。",
+        "  根據章編號分章輸出(第一章)：依文中的「第X章」切章（預設），章內再依字數分段。",
+        "  根據字數自編章節輸出(4000字合成一章)：文章沒有章標題時使用，",
+        "    依 chars_per_auto_chapter 的字數自動分成「第一章、第二章…」，並在換行處切斷。",
+        "  「第X章」的判斷規則（章編號模式）：",
+        "    ‧ 必須單獨一行，只寫「第X章」（X 可為中文數字或阿拉伯數字，如 第三章、第十二章、第123章），",
+        "      前後可有空白（含全形空白）或括號，例如【第三章】。",
+        "    ‧ 後面接了任何其他文字都不算章標題，例如「第五章是將…」、「第一章 道可道」、「第三章：標題」。",
+        "      這樣正文中引用「第X章」的句子才不會被誤認成新的一章。",
+        "    ‧ 第一個章標題之前的文字會獨立成「前言」，不會和第一章混在一起。",
+        "    ‧ 檔名格式：檔名-編號章名-段落號-結尾字元位置，例：老子-000前言-0001-8、老子-001第一章-0002-17",
+        "[chars_per_auto_chapter]（自編章節字數）",
+        "  只用於「根據字數自編章節輸出」模式：每一章大約幾個字，預設 4000。其他模式不作用。",
+        "[replace_fullwidth_space]（以半形空白取代全形空白）",
+        "  勾選：輸出文字與預覽中的全形空白（　）換成半形空白。有些 AI 語音無法正常處理全形空白。",
+        "[append_fullwidth_period]（輸出文字末端增加全形句點）",
+        "  勾選：輸出文字的最後一個字若不是分段符號，就補上「。」，避免 AI 語音把最後一個字的尾音吃掉。",
+        "[strip_line_leading_space]（刪除行首空白字元）",
+        "  勾選：刪除每一行行首的空白（全形、半形都算），避免 AI 語音唸到行首空白時產生顫音。",
+        "[remove_blank_lines]（刪除空白行）",
+        "  勾選：沒有任何字（或只有空白）的行整行刪除，輸出的結尾也不留空行。",
+        "[chapter_heading_symbols]（特殊符號分章）",
+        "  預設空白＝不額外分章。有些文章除了「第X章」之外，還用符號標示小標題，可以填在這裡。",
+        "  填入「兩個字一組」的符號：第 1 個字是開頭符號、第 2 個字是結尾符號。",
+        "  例：填「【】＜＞」，整行以「【」或「＜」開頭、並以「】」或「＞」結尾的行，就會當成新的一章。",
+        "    ‧ 該行必須單純：符號中間至少有一個字，且中間不能再出現這些符號。",
+        "      例如「【註一】說明文字【註二】」不會被當成標題。",
+        "  split_by_chapter 三種模式都有作用，章名依模式而定：",
+        "    ‧ 根據章編號分章輸出：章名為「第X章_001【標題】」。001 是該章內的流水號，每章重新從 001 起算；",
+        "      出現在第一個「第X章」之前的符號標題，章名前綴是「前言」。",
+        "    ‧ 根據字數自編章節輸出：同樣是「第X章_001【標題】」，第X章是按字數自編的章號。",
+        "      若字數分界剛好落在標題與內文之間，會改在標題之前分章，讓標題跟著內文走。",
+        "    ‧ 無（以及章編號模式但全文沒有任何「第X章」時）：每個標題自己就是一章，章名就是標題，",
+        "      例如 001【標題】、002【標題】；第一個標題之前的文字是「前言」。",
+        "  不分段（max_chars_per_segment 小於 100）時，這個欄位不作用。",
+        "",
+        "■ 輸出說明",
+        "text：目前這一項的文字內容（已套用上面的勾選選項）。",
+        "full_path / file_name / file_name_no_ext：不分段時是原檔案的路徑與檔名；",
+        "  分段時是「虛擬」的檔名（含章名、段落號、結尾字元位置），可用來替語音檔命名。",
+        "",
+        "■ 節點上的其他元件",
+        "🔄 Refresh File List：依目前設定即時預覽，顯示完整清單與 seed 對應的完整內容。",
+        "檔案內容 (Content Preview)：唯讀，顯示目前這一項的文字。",
+        "檔案清單 (File List)：唯讀，每行格式為「序號- 檔名-章名-段落號-結尾字元位置」。",
+        "  執行節點後，清單超過 60 項時只列出目前項目附近的項目（完整清單請按 Refresh）；",
+        "  內容預覽最多顯示 5000 字，但 text 輸出永遠是完整內容。",
+    ].join("\n");
+
     const setupLoadTextFromFolder = (nodeType, nodeName) => {
         if (nodeType.__flower_ltff_setup_done) return;
         nodeType.__flower_ltff_setup_done = true;
@@ -601,6 +772,8 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
                         strip_line_leading_space: wv("strip_line_leading_space", "true"),
                         // 勾選時預覽框也會刪除空白行（與節點輸出一致）
                         remove_blank_lines: wv("remove_blank_lines", "true"),
+                        // 特殊符號分章（例如「【】＜＞」）：預覽的章節切分要與節點輸出一致；空白＝不額外分章
+                        chapter_heading_symbols: wv("chapter_heading_symbols", "").trim(),
                     });
 
                     try {
@@ -629,14 +802,15 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
                         if (cp) { cp.value = `預覽失敗：${e}`; if (cp.inputEl) cp.inputEl.value = cp.value; }
                     }
                 });
+                rfBtn.label = rfBtn.name;   // 畫面顯示的文字（沒有 label 時按鈕會直接顯示 name）
                 rfBtn.name = "ltff_refresh_btn";
                 rfBtn.serialize = false;
             }
 
             // 不自訂 computeSize 也不攔截 onResize——完全交給 ComfyUI 原生系統管理，
             // 就像 setupTCSCConverter 一樣，拖曳時節點高度自然伸縮，不會產生迴圈。
-            // 初始高度加大以確保 refresh_btn 在所有 widget 之後仍可見
-            this.size = [500, 650];
+            // 初始高度加大以確保 Refresh 按鈕在所有 widget 之後仍可見（說明按鈕由 addHelpButton 接在其下方）
+            this.size = [500, 720];
         };
 
         // 從已儲存的工作流程載入後回填顯示值（由 onExecuted 在重新執行時更新，無需額外處理）
@@ -930,6 +1104,7 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
                         console.error("[FlowerAudioMerge] Refresh 失敗：", e);
                     }
                 });
+                rfBtn.label = rfBtn.name;   // 畫面顯示的文字（沒有 label 時按鈕會直接顯示 name）
                 rfBtn.name = "refresh_btn";
                 rfBtn.serialize = false;
                 rfBtn._is_base_widget = true;
@@ -1062,6 +1237,7 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
                         window.alert("Error: " + e);
                     }
                 });
+                ibtn.label = ibtn.name;   // 畫面顯示的文字（沒有 label 時按鈕會直接顯示 name）
                 ibtn.name = "install_torchaudio_btn";
                 ibtn.serialize = false;
                 ibtn._is_base_widget = true;
@@ -1330,6 +1506,362 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
         };
     };
 
+    // ── 各節點「❓ 說明 (Help)」彈窗的文字（純文字；反斜線要寫成 \\）───────────────
+    // 欄位增減或行為改變時，記得同步更新這裡。
+    const NODE_HELP = {
+        [TARGET_KEY]: {
+            title: "🌸Flower Multiline Prompt Selector 使用說明",
+            text: `■ 這個節點在做什麼
+從資料夾裡的文字檔（.txt / .md）挑選提示詞（prompt），組合成一段文字輸出。
+常用來做「萬用字元（wildcards）」：人物、服裝、背景各放一個檔案，每次自動搭配出不同的提示詞。
+
+■ 文字檔怎麼寫
+- 一行就是一個「單位」（一個可被抽中的選項），空白行忽略。
+- 要讓多行算成同一個單位：某一行以 { 開頭，到某一行以 } 結尾（} 後面可再加逗號），
+  中間全部算一個單位；最外層的 { } 不會輸出。
+- /* 這裡是註解 */ 是否從輸出中刪除，由 remove_comments 決定。
+  跨行的註解請寫在 { } 區塊裡面；單獨一行的註解也會被當成一個單位（抽中時輸出是空的）。
+- 檔案請用 UTF-8 編碼；副檔名要用小寫（.txt、.md）。
+
+■ 基本使用步驟
+1. 在 directory 填入資料夾路徑（留空＝節點資料夾內的 wildcards 資料夾）。
+2. 按「Refresh Files」：下方會列出按鈕，一個檔案一個。
+3. 點檔案按鈕，選擇啟用方式（Disable / Random / Ordered，或直接點某一行指定它）。
+   新出現的檔案一律是 OFF；全部都是 OFF 時輸出是空的。
+4. 執行工作流程。seed 的「生成後控制」設為 increment，每次就換下一組。
+
+■ 欄位說明
+[directory]
+  絕對路徑直接使用；相對路徑以節點資料夾內的 wildcards 為起點。
+[filter_keyword]
+  只列出檔名含有關鍵字的檔案。| 表示「或」，& 表示「且」，
+  例如 A&B|C ＝（A 且 B）或 C。不分大小寫。
+[negativeKeyword]
+  排除檔名含有關鍵字的檔案，寫法同上。
+[exclude_ascii_only]
+  打開後排除「檔名全是英文、數字、半形符號」的檔案。預設關閉。
+[seed]
+  決定取哪一個單位。seed 和設定相同，結果就相同。
+[control after generate]
+  每次執行後 seed 要不要改變：fixed / increment / decrement / randomize。
+[continuous_processing]
+  同一個結果連續用幾次。實際索引＝seed ÷ continuous_processing（取整數），
+  例如填 4，seed 0～3 的結果相同。
+[output_mode]
+  組合模式 Combination：每個啟用的檔案各取一個單位，用「, 」串起來（順序同按鈕由上到下）。
+  循序模式 Sequential：把所有啟用檔案的單位排成一個大清單，每次取一個。
+  依序輸出整個文字檔 Whole File：每次輸出一個啟用檔案的完整內容
+    （只分啟用與 OFF，Random / Ordered / 指定行沒有差別）。
+[remove_comments]
+  開（預設）：輸出時刪除 /* */ 註解。節點上的預覽框仍顯示原文。
+[file_configs]
+  節點自動記錄各檔案的啟用狀態（JSON），一般不用改。手動改過後要按 Refresh 才會反映到按鈕上。
+
+■ 按鈕
+Refresh Files：重新讀取資料夾，更新清單與單位數量，並預覽目前設定的輸出。
+全部 OFF / 全部 Random / 全部 Ordered：一次設定所有檔案。
+檔案按鈕：左邊是目前狀態，右邊 [數字] 是單位數量。點擊開啟選擇視窗，搜尋框可過濾內容。
+  OFF      不使用這個檔案
+  RANDOM   依 seed 隨機抽一個
+  ORDERED  依 seed 由上到下依序取
+  PICKED   固定使用你點選的那一個單位
+
+■ 輸出
+Final Selection：唯讀預覽（保留註解原文）。
+text（輸出接點）：實際送出的文字。`,
+        },
+
+        FlowerStringComparison: {
+            title: "🌸Flower 字串比對 使用說明",
+            text: `■ 這個節點在做什麼
+在「字串A」裡尋找「字串B」出現的位置。常用來判斷檔名或提示詞裡有沒有某個關鍵字。
+
+■ 欄位說明
+[字串A] 被搜尋的文字（可以很長、多行）。
+[字串B] 要找的文字。請不要留空（空白時回報的結果沒有意義）。
+[比對模式]
+  從前面開始比對：由開頭往後找。
+  從後面開始比對：由結尾往前找。
+[比對次數] 要找第幾個出現的地方。1＝第一個（從後面比對時就是最後一個）。
+[區分大小寫] 開（預設）：Cat 和 cat 不同；關：視為相同。
+
+■ 輸出
+位置（INT）：字串B 開頭在字串A 中的位置。第 1 個字元是 0，
+  不論從哪一邊找，位置都是從開頭起算。找不到是 -1。
+是否有找到（BOOLEAN）：true / false。
+
+■ 範例（字串A＝banana，字串B＝na）
+從前面、第 1 次 → 2
+從前面、第 2 次 → 4
+從後面、第 1 次 → 4
+從前面、第 3 次 → -1（只出現 2 次）
+
+■ 注意
+- 換行也算一個字元。
+- 內容重疊時兩個方向的算法不同：在 aaaa 裡找 aa，
+  從前面比對可找到位置 0、1、2 三次；從後面比對只找到 2、0 兩次。
+- 本節點沒有預覽框，請把輸出接到可顯示數值的節點查看。`,
+        },
+
+        FlowerTCSCConverter: {
+            title: "🌸Flower TCSC Converter 使用說明",
+            text: `■ 這個節點在做什麼
+把中文在「繁體（台灣用語）」和「簡體」之間轉換（使用 OpenCC）。
+不只轉換字形，常用詞彙也會一起轉，例如 軟體 ↔ 软件、滑鼠 ↔ 鼠标。
+
+■ 第一次使用
+需要 OpenCC 套件。按「自動偵測並安裝 OPENCC」：
+  已安裝 → 顯示安裝位置。
+  未安裝 → 詢問是否安裝，確認後自動下載安裝（需要網路，進度看 ComfyUI 後台視窗）。
+安裝完成後請重新啟動 ComfyUI。
+
+■ 欄位說明
+[text_input] 要轉換的文字（也可以由其他節點接線傳入）。
+[conversion_mode]
+  Traditional (TW) -> Simplified：台灣繁體轉簡體（預設）。
+  Simplified -> Traditional (TW)：簡體轉台灣繁體。
+
+■ 輸出
+Conversion Result：執行後顯示轉換結果（唯讀）。
+text_output（輸出接點）：轉換後的文字。
+OpenCC 未安裝時，輸出會是錯誤訊息 Error: opencc missing。`,
+        },
+
+        FlowerRemoveCommentedText: {
+            title: "🌸Flower Remove Commented Text 使用說明",
+            text: `■ 這個節點在做什麼
+把文字裡的註解刪掉後輸出。可以在提示詞裡寫備註，送給 AI 之前自動移除。
+
+■ 欄位說明
+[text] 要處理的原文（多行）。
+[starting_line_comment] 單行註解的開頭符號，預設 //。從這個符號起到該行結尾全部刪除。
+[enclosed_comment_start] 區塊註解的開始符號，預設 /*。
+[enclosed_comment_end] 區塊註解的結束符號，預設 */。
+  開始到結束之間（可跨行）連同符號一起刪除。
+
+某一欄留空＝不使用那一種註解（區塊註解的開始、結束缺一個就不處理）。
+
+■ 範例
+原文：
+  一隻貓 // 這是備註
+  /* 這段
+  不要 */在草地上
+輸出：
+  一隻貓
+  在草地上
+
+■ 注意
+- 單行註解符號出現在一行的任何位置都會生效，所以網址 http://abc 會被切成 http:。
+  文字裡有網址時，請把 starting_line_comment 改成別的符號或清空。
+- 只有開始符號、沒有結束符號時，從開始符號到全文結尾都會被刪除。
+- 區塊註解不能巢狀（註解裡面再包註解）。
+- 刪除後留下的空白和空白行不會自動清除。
+
+■ 輸出
+text（輸出接點）：刪除註解後的文字。`,
+        },
+
+        FlowerSplitSentences: {
+            title: "🌸Flower Split Sentences 使用說明",
+            text: `■ 這個節點在做什麼
+在指定的標點符號後面換行，把一整段文字拆成一句一行。常用在語音合成（TTS）或字幕的前置處理。
+
+■ 欄位說明
+[text] 要分割的原文。
+[split_symbols] 要在哪些符號「後面」換行。每一個字元各自算一個符號，直接連著寫。
+  預設：,.?!;:，。？！；：
+
+■ 處理規則
+1. 在每個分割符號後面換行（符號留在前一行）。
+2. 原本就有的換行照樣保留。
+3. 每一行前後的空白去掉，空白行刪除。
+
+■ 範例
+原文：今天天氣很好，我們去公園。你要來嗎？
+輸出：
+  今天天氣很好，
+  我們去公園。
+  你要來嗎？
+
+■ 輸出
+Output Preview (輸出預覽)：執行後顯示結果。
+split_text（輸出接點）：分割後的文字。
+
+■ 注意
+- 預設含有半形的 . 和 :，所以 3.14 會拆成「3.」「14」，12:30 會拆成「12:」「30」。
+  文字裡有小數、時間或網址時，請把這兩個符號從 split_symbols 拿掉。
+- 連續的符號（例如 ！！）會讓第二個符號單獨成一行。
+- 句尾的下引號會被分到下一行（例如「好。」會變成兩行：「好。 和 」）。`,
+        },
+
+        FlowerAudioMerge: {
+            title: "🌸Flower Audio Merge 使用說明",
+            text: `■ 這個節點在做什麼
+把資料夾裡的多個音檔（WAV / MP3 / FLAC）接成一段音訊。
+常用來把 AI 語音逐段產生的檔案合併成整章。
+
+■ 基本使用步驟
+1. 在 directory 填入音檔資料夾的完整路徑。
+2. 按「🔄 Refresh Files」列出音檔。
+3. 勾選要合併的檔案（ON），或改用「強制自動」模式讓節點自動挑選。
+4. 把 audio 接到 Save Audio 類節點後執行（本節點只合併，不會自己存檔）。
+
+■ 欄位說明
+[directory] 音檔資料夾的絕對路徑。
+[filterKeyword] 只列出檔名含關鍵字的音檔。| 表示「或」，& 表示「且」，
+  例如 台灣&人物|日本。不分大小寫。
+[negativeKeyword] 排除檔名含關鍵字的音檔，寫法同上。
+[inputFormatSelector] 只列出某種格式：ALL / WAV / MP3 / FLAC。
+[appendOutputName] 加在 fileName 輸出後面的文字，預設 _Merge。
+[fileConfigs] 節點自動記錄勾選狀態（JSON），一般不用改。
+[autoOutputMode]
+  無強制自動輸出：合併你勾選（ON）的音檔。
+  強制自動依章節分段輸出：依檔名中的「第X章」分組，seed 決定輸出哪一章。
+    檔名沒有「第X章」的音檔（例如前言）歸成一組排在最後。
+  強制自動依檔案數量分段輸出：每 autoSegmentCount 個檔案一批，seed 決定輸出哪一批。
+  兩種強制模式都不看 ON/OFF，直接使用資料夾裡符合格式與關鍵字的全部音檔。
+[seed] 強制模式的章節／批次編號，從 0 開始；超過總數會繞回第一個。
+[control after generate] 設為 increment，每次執行就自動換下一章／下一批。
+[autoSegmentCount] 每批幾個檔案（只在「依檔案數量」模式使用），預設 4。
+[remove_long_silence] 開（預設）：合併前先刪掉每個音檔裡過長的靜音（常見於 AI 語音的瑕疵）。
+[threshold_db] 音量低於此值視為靜音（0 dB 是最大音量），預設 -20。
+  小聲的語音被剪掉時，把數值調低（例如 -35）。
+[min_silence_sec] 靜音至少持續幾秒才剪，預設 2.0。
+[keep_sec] 剪掉靜音時，前後各保留幾秒（靜音在開頭或結尾時只保留靠語音那一側），預設 0.3。
+
+■ 按鈕
+🔄 Refresh Files：重新讀取清單（已勾選的狀態會保留）。
+全選 / 全不選 / 反選：一次改變所有勾選。
+隱藏清單 / 顯示清單：只收起或展開檔案按鈕，不影響勾選。
+⚙️ 安裝 torchaudio：環境缺少 torchaudio 時使用，裝完要重新啟動 ComfyUI。
+檔案按鈕：點一下切換 ON / OFF。
+
+■ 合併規則
+- 依檔名的字母順序合併，編號請補零（001、002…010），否則 10 會排在 2 前面。
+- 統一轉成 48000 Hz。全部是單聲道就輸出單聲道；只要有一個雙聲道就輸出雙聲道。
+
+■ 輸出
+audio：合併後的音訊。
+count：成功合併的檔案數。
+length：總長度（秒）。
+fileName：第一個音檔的檔名（不含副檔名）＋ appendOutputName；
+  依章節模式會在中間加上 -第X章。
+已選音檔框：顯示勾選的檔案；執行後顯示實際合併的檔案。`,
+        },
+
+        FlowerCutSilence: {
+            title: "🌸Flower Cut Silence 使用說明",
+            text: `■ 這個節點在做什麼
+找出音訊中持續太久的靜音並剪掉，讓語音更緊湊（類似 Audacity 的「截斷靜音」）。
+
+■ 基本使用步驟
+1. 把音訊接到 audio 輸入（例如 Load Audio 節點）。
+2. 執行工作流程。
+3. 在節點上的播放器按播放，試聽結果；不滿意就調整參數再執行。
+4. 要存檔請把 audio 輸出接到 Save Audio 類節點（播放器用的是暫存檔）。
+
+■ 欄位說明
+[audio] 要處理的音訊。
+[threshold_db] 臨界值：音量低於此值視為靜音。0 dB 是最大音量，
+  數字越小代表要越安靜才算靜音。預設 -20。
+[min_silence_sec] 靜音至少持續幾秒才剪，預設 2.0 秒。
+[keep_sec] 剪掉靜音時前後各保留幾秒，讓停頓保持自然，預設 0.3 秒。
+
+■ 範例
+用預設值時，兩句話中間有 5 秒靜音：保留前 0.3 秒和後 0.3 秒，剪掉中間 4.4 秒。
+靜音在音訊最開頭或最結尾時，只保留靠語音那一側的 0.3 秒。
+
+■ 調整建議
+小聲的語音被剪掉 → 把 threshold_db 調低（例如 -35）。
+該剪的停頓沒被剪（有底噪）→ 把 threshold_db 調高（例如 -15）。
+停頓較短、沒達到秒數 → 把 min_silence_sec 調小。
+
+■ 輸出
+audio：裁切後的音訊。
+
+■ 注意
+- 整段都低於臨界值時，為避免輸出空音訊，會原樣輸出。
+- 一次輸入多段音訊（batch）時，播放器只播第一段。`,
+        },
+
+        FlowerIntFromLines: {
+            title: "🌸Flower Int From Lines 使用說明",
+            text: `■ 這個節點在做什麼
+在文字框裡列出多個整數（一行一個），每次依 seed 取出其中一個，輸出成 INT。
+常用來依序切換尺寸、步數等數值。
+
+■ 欄位說明
+[text] 一行一個整數；行尾的逗號可有可無（半形或全形）；可以是負數；空白行忽略。
+  任何一行不是整數（例如 abc、3.5、一行放兩個數字）會顯示錯誤並指出第幾行。
+[seed] 要取第幾個，從 0 開始（0＝第一個）；超過行數會繞回第一個。
+[control after generate] 設為 increment，每次執行就自動換下一個。
+[continuous_processing] 同一個數字連續用幾次。
+  實際索引＝seed ÷ continuous_processing（取整數）。
+總行數 (Line Count)：唯讀，目前有幾個有效行。text 由其他節點接線傳入時，執行後才更新。
+
+■ 範例
+text：
+  100,
+  200,
+  300
+continuous_processing＝2 時：seed 0、1 → 100；2、3 → 200；4、5 → 300；6 → 100。
+
+■ 輸出
+int：取出的整數。`,
+        },
+
+        FlowerFileNameCombination: {
+            title: "🌸Flower File Name Combination 使用說明",
+            text: `■ 這個節點在做什麼
+用資料夾名稱、檔名、後綴字和日期時間，組出存檔用的路徑與檔名，
+再接到存檔節點的 filename_prefix 之類的欄位。
+
+■ 欄位說明
+[MainFolderName] 主資料夾，可用 / 分成多層。
+[SubFolderName] 子資料夾。
+[same_as_subfolder] 開（預設）：檔名直接使用 SubFolderName，FileName 欄位鎖定。
+[FileName] 檔名（same_as_subfolder 關閉時才使用）。
+[Suffix] 後綴字，例如 Take2。
+[DATE_format] 日期格式，預設 %Y-%m-%d → 2026-12-14
+[TIME_format] 時間格式，預設 %H-%M-%S → 15-30-05
+[DATETIME_format] 日期時間格式，預設 %Y%m%d-%H%M%S → 20261214-153005
+  格式代碼：%Y 年、%m 月、%d 日、%H 時、%M 分、%S 秒。
+[FullNameFormat] 組成 FullNameOut 的樣板。
+[PathNameFormat] 組成 PathNameOut 的樣板。
+[FileNameFormat] 組成 FileNameOut 的樣板。
+
+■ 樣板可用的標籤（大小寫要完全一樣）
+%MainFolderName  主資料夾
+%SubFolderName   子資料夾
+%FileName        檔名
+%Suffix          後綴字
+%DATE            日期
+%TIME            時間
+%DATETIME        日期時間
+
+■ 輸出範例（其他欄位用預設值）
+FullNameOut：
+  WildcardsTest/Z-Image-Turbo/2026-12-14-ArtStyle_Test/ArtStyle_Test-20261214-153005-Take2
+PathNameOut：
+  WildcardsTest/Z-Image-Turbo/2026-12-14-ArtStyle_Test/
+FileNameOut：
+  ArtStyle_Test-20261214-153005-Take2
+
+■ 注意
+- 輸出中的反斜線 \\ 會統一換成 /。
+- 名稱欄位輸入 : * ? " < > | 會自動刪除；
+  SubFolderName、FileName、Suffix 連 / 和 \\ 也會刪除。
+- 要指定磁碟機（例如 D:/），請直接寫在 FullNameFormat / PathNameFormat 的開頭。
+- FileNameOut 一律不含資料夾分隔符號。
+- 每次執行都會重新取得目前時間。`,
+        },
+
+        FlowerLoadTextFromFolder: {
+            title: "🌸Flower Load Text From Folder 使用說明",
+            text: LTFF_HELP_TEXT,
+        },
+    };
+
     app.registerExtension({
         name: "Flower.MultilinePromptSelector.V31",
         async beforeRegisterNodeDef(nodeType, nodeData, app) {
@@ -1352,44 +1884,18 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
             } else if (nodeData.name === "FlowerIntFromLines") {
                 setupIntFromLines(nodeType, nodeData.name);
             } else if (nodeData.name === "FlowerFileNameCombination") {
-                // 修改原型以增加幫助按鈕與預設寬度
+                // 修改原型以設定預設寬度
                 const onNodeCreated = nodeType.prototype.onNodeCreated;
                 nodeType.prototype.onNodeCreated = function () {
                     const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
                     this.size[0] = 600;
-
-                    if (!this.widgets.find(w => w.name === "help_btn")) {
-                        const hb = this.addWidget("button", "Help / 使用說明 (?)", null, () => {
-                            window.alert(`🌸 [Flower FileNameCombination] 使用說明 🌸
-
-本節點用於組合複雜的存檔檔名，支援動態日期與路徑。
-
-1. 變數預覽：
-   可以使用以下標籤於 Format 欄位中：
-   - %MainFolderName : 第一欄輸入的主目錄
-   - %SubFolderName  : 第二欄輸入的次目錄
-   - %FileName       : 檔名 (如果勾選 same_as_subfolder 則等同於 SubFolderName)
-   - %Suffix         : 後綴字
-   - %DATE           : 格式化日期 (依 DATE format)
-   - %TIME           : 格式化時間 (依 TIME format)
-   - %DATETIME       : 格式化日期時間 (依 DATETIME format)
-
-2. 格式範例：
-   - FullNameOut: %MainFolderName/%DATE-%SubFolderName/%FileName-%Suffix
-   - 輸出的 / 會自動被轉換成作業系統對應的路徑分隔符。
-
-3. 自動同步：
-   - 勾選 "same_as_subfolder" 會自動聯動 SubFolderName 與 FileName，
-     簡化「目錄名即檔名」的常見需求。
-
-⚠️ 注意：系統會自動過濾非法字元 (* : ? " < > | 等)。`);
-                        });
-                        hb.name = "help_btn";
-                        hb.serialize = false;
-                    }
                     return r;
                 };
             }
+
+            // 說明按鈕要在上面各節點的設定之後才加，按鈕才會排在該節點所有欄位的最後面
+            const help = NODE_HELP[nodeData.name];
+            if (help) addHelpButton(nodeType, help);
         },
         nodeCreated(node, app) {
             if (node.comfyClass === "FlowerFileNameCombination") {

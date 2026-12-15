@@ -126,10 +126,16 @@ def _append_fullwidth_period(text, split_symbols):
     return body + "。" + text[len(body):]
 
 
-# 章節標題正規式：行首（允許前置空白與各式括弧）後接「第 + 中文/阿拉伯數字 + 章」
-# 例：第一章、第十二章、第123章、【第三章】、（第二章）、「第五章」皆能命中
+# 章節標題正規式：「這一行」除了「第 + 中文/阿拉伯數字 + 章」之外，不能再有其他文字。
+#   - 行首：允許前置空白（含全形空白、BOM）與各式開頭括弧
+#   - 行尾：只允許空白與各式結尾括弧，然後就必須是行尾（$）
+# 例：第一章、第十二章、第123章、【第三章】、（第二章）、「第五章」皆能命中；
+#     「　　第五章是將天地自然的法則…」這類正文引用「第X章」的句子，因為後面還有文字，不會命中。
+# 注意：行尾只允許「水平」空白 [^\S\n]（不含換行），否則會把下一行行首的縮排一起吃掉，
+#       讓下一行的 ^ 對不上而漏掉章標題。行首的 \s 允許跨行，讓章標題前的空白行歸入新的一章。
 _CHAPTER_RE = re.compile(
-    r'^[\s\[\(【「《（〈\<《【]*第[一二三四五六七八九十百千零〇兩0-9０-９]+章',
+    r'^[\s' + chr(0xFEFF) + r'\[\(【「《（〈\<《【]*第[一二三四五六七八九十百千零〇兩0-9０-９]+章'
+    r'[^\S\n]*[\]\)】」》）〉>]*[^\S\n]*$',
     re.MULTILINE,
 )
 # 從章節匹配字串中再抽出純「第X章」標籤（去除前置空白與括弧）
@@ -247,43 +253,140 @@ def _split_by_char_count(text, chars_per_chapter):
     ]
 
 
+# 「前言」區塊的標籤：第一個章節（第X章；沒有第X章可依附時則是第一個特殊符號標題）之前若有實際文字，
+# 獨立成「前言」，不與第一章混在一起。前言的章節序號是 0（檔名顯示為 000前言），第一章仍是 001。
+_PREFACE_LABEL = "前言"
+
+# 特殊符號標題的文字會放進輸出檔名，先拿掉檔名不能使用的字元（Windows 禁用 \ / : * ? " < > |）
+_ILLEGAL_FILENAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\r\n]')
+
+
+def _build_heading_re(heading_symbols):
+    """
+    把「特殊符號」欄位（例："【】＜＞"）轉成「整行標題」的正規式；欄位空白或湊不出一組符號時回傳 None。
+
+    符號兩個字一組：第 1 個字是開頭符號、第 2 個字是結尾符號。
+    "【】＜＞" → 開頭符號 { 【, ＜ }、結尾符號 { 】, ＞ }（欄位內的空白會忽略；字數是奇數時最後一個字忽略）。
+
+    一行只要符合下面全部條件就是標題：
+      - 以任一開頭符號開頭、以任一結尾符號結尾（不必是同一組，例如 ＜標題】 也算）；
+      - 前後的空白（含全形空白）不計；
+      - 開頭與結尾符號中間至少有一個字，而且中間不能再出現任何開頭或結尾符號。
+        所以「【註一】說明文字【註二】」這種正文中夾帶符號的長句不會被當成標題，
+        原因與「第五章是…」不能當成章標題相同：標題必須是單純的一行。
+    比對結果的第 1 個群組是標題本身（不含前後空白）。
+    和 _CHAPTER_RE 一樣，行首的 \\s 允許跨行，讓標題前的空白行歸入新的一章。
+    """
+    chars = [c for c in heading_symbols if not c.isspace()]
+    pair_count = len(chars) // 2
+    if pair_count == 0:
+        return None
+    opens = "".join(re.escape(c) for c in chars[0:pair_count * 2:2])
+    closes = "".join(re.escape(c) for c in chars[1:pair_count * 2:2])
+    return re.compile(
+        r'^[\s' + chr(0xFEFF) + r']*'
+        + r'([' + opens + r'][^' + opens + closes + r'\n]+[' + closes + r'])'
+        + r'[^\S\n]*$',
+        re.MULTILINE,
+    )
+
+
 def _split_by_chapters(text):
     """
-    依「第X章」章節標題將全文切成多個區塊。
+    依「第X章」章節標題將全文切成多個區塊。章標題必須單獨一行（見 _CHAPTER_RE）。
 
-    規則：
-      - 第一個區塊：從檔頭到「第二章」之前（包含前言與第一章內容）
-      - 之後每個區塊：從該章標題行首到下一章標題行首之前
-      - 最後一個區塊：最末章到檔尾
+    區塊規則：
+      - 第一個章標題之前若有實際文字，獨立成「前言」（章節序號 0），不與第一章混在一起；
+        之前若只有空白，就不另立前言，空白併入第一章。
+      - 每一章：從該章標題行首（含它前面的空白行）到下一章標題行首之前；最末章到檔尾。
 
-    若找不到任何章節標題（或僅有一個），回傳 [(0, len(text), "<label>")]。
-    回傳 [(start, end, chapter_label), ...] 列表，label 例如 "第一章"。
-    無章節時 label 為 ""；單一章節時 label 取唯一匹配的標籤。
+    找不到任何章標題時，整篇視為單一區塊，回傳 [(0, len(text), "", 1)]（無標籤）。
+    回傳 [(start, end, 章節標籤, 章節序號), ...]，例如 (0, 120, "第一章", 1)。
     """
     n = len(text)
     matches = list(_CHAPTER_RE.finditer(text))
-
-    # 沒有章節標題：整篇視為單一區塊，無標籤
     if not matches:
-        return [(0, n, "")]
+        return [(0, n, "", 1)]
 
-    # 只有一個章節標題：整篇單一區塊，標籤取該章
-    if len(matches) == 1:
-        return [(0, n, _chapter_label(matches[0].group(0)))]
-
+    starts = [m.start() for m in matches]
     blocks = []
-    # 首區塊：0 → 第二章起點（含前言與第一章），標籤＝第一章
-    blocks.append((0, matches[1].start(), _chapter_label(matches[0].group(0))))
-    # 中間區塊：第i章起點 → 第(i+1)章起點，標籤＝第i章
-    for i in range(1, len(matches) - 1):
-        blocks.append((
-            matches[i].start(),
-            matches[i + 1].start(),
-            _chapter_label(matches[i].group(0)),
-        ))
-    # 末區塊：最末章起點 → 檔尾，標籤＝末章
-    blocks.append((matches[-1].start(), n, _chapter_label(matches[-1].group(0))))
+    if _BLANK_LINE_RE.fullmatch(text[:starts[0]]):
+        starts[0] = 0
+    else:
+        blocks.append((0, starts[0], _PREFACE_LABEL, 0))
+
+    for i, m in enumerate(matches):
+        end = starts[i + 1] if i + 1 < len(matches) else n
+        blocks.append((starts[i], end, _chapter_label(m.group(0)), i + 1))
     return blocks
+
+
+def _split_by_headings(text, blocks, heading_re, skip_chapter_lines=False, movable_ends=False):
+    """
+    在章節區塊之上，再依特殊符號標題切開（三種章節模式共用）。
+
+      blocks             : 各模式算好的章節區塊 [(start, end, 章節標籤, 章節序號), ...]
+      heading_re         : _build_heading_re 的結果
+      skip_chapter_lines : True = 本身就是「第X章」的行（如 【第三章】）不再當成特殊符號標題
+                           （章編號模式使用，因為它已經是章的分界了）
+      movable_ends       : True = 章的分界是按字數算出來的（字數自編章節模式），
+                           若分界剛好落在標題與它的內文之間，就把分界挪到標題之前
+
+    標籤規則：
+      - 區塊有章節標籤（第X章、前言）：從標題起的小節叫 "<章標籤>_<三位數流水號><整行標題>"，
+        例 "第三章_001【太上老君與李老子】"；流水號每章從 001 起算，章節序號沿用所屬的章。
+      - 沒有任何章節可依附（模式「無」，或章編號模式但全文沒有「第X章」）：
+        每個標題自己就是一章，標籤是標題本身，章節序號依序 1, 2, 3…；
+        第一個標題之前的實際文字是「前言」（序號 0）。
+
+    全文找不到任何標題時，原樣回傳 blocks。
+    """
+    # 蒐集標題：(標題第一個字的位置, 含前面空白行的行首位置, 該行結尾位置, 檔名可用的標題文字)
+    headings = []
+    for m in heading_re.finditer(text):
+        title = m.group(1)
+        if skip_chapter_lines and _CHAPTER_RE.match(title):
+            continue
+        headings.append((m.start(1), m.start(), m.end(), _ILLEGAL_FILENAME_CHARS_RE.sub("", title)))
+    if not headings:
+        return blocks
+
+    top_level = not any(label for _, _, label, _ in blocks)   # 沒有任何章節可依附
+    blocks = list(blocks)   # 自編章節的分界可能要挪動，複製一份再改
+    result = []
+    for i in range(len(blocks)):
+        start, end, label, num = blocks[i]
+        inner = [h for h in headings if start <= h[0] < end]
+
+        if movable_ends and i + 1 < len(blocks):
+            # 這一章的最後只剩標題行（內文被分到下一章）→ 把分界挪到標題之前，讓標題跟著內文走
+            while inner and _BLANK_LINE_RE.fullmatch(text[inner[-1][2]:end]):
+                cut = max(start, inner[-1][1])
+                if _BLANK_LINE_RE.fullmatch(text[start:cut]):
+                    break   # 這一章除了標題沒有別的內容，不能再挪（否則整章消失）
+                end = cut
+                inner.pop()
+                blocks[i + 1] = (cut,) + blocks[i + 1][1:]
+
+        if not inner:
+            result.append((start, end, label, num))
+            continue
+
+        cuts = [max(start, h[1]) for h in inner]
+        if _BLANK_LINE_RE.fullmatch(text[start:cuts[0]]):
+            cuts[0] = start   # 區塊一開頭就是標題：不另立只有空白的一段
+        elif label:
+            result.append((start, cuts[0], label, num))
+        else:
+            result.append((start, cuts[0], _PREFACE_LABEL, 0))
+
+        for j, heading in enumerate(inner):
+            sub_end = cuts[j + 1] if j + 1 < len(inner) else end
+            if top_level:
+                result.append((cuts[j], sub_end, heading[3], j + 1))
+            else:
+                result.append((cuts[j], sub_end, f"{label}_{j + 1:03d}{heading[3]}", num))
+    return result
 
 
 # 成對括號表：開頭括號 → 對應的結尾括號。
@@ -574,7 +677,8 @@ def _segment_cache_bucket(key):
         return bucket
 
 
-def _segment_file(text, max_chars, split_symbols, split_by_chapter, chars_per_auto_chapter):
+def _segment_file(text, max_chars, split_symbols, split_by_chapter, chars_per_auto_chapter,
+                  chapter_heading_symbols=""):
     """
     計算一個檔案的分段結果（內容全是空白行的段落已略過）。
     回傳 ((start, end, 章節標籤, 章節序號), ...)，start / end 是整篇文字中的字元位置。
@@ -584,16 +688,28 @@ def _segment_file(text, max_chars, split_symbols, split_by_chapter, chars_per_au
     """
     # 先以章節為單位切塊（若關閉則整篇視為單一區塊），
     # 再在每塊內依字數上限細分，確保段落不跨章。
-    # 依下拉選單決定章節切塊策略
+    # 依下拉選單決定章節切塊策略；每個區塊是 (起點, 終點, 章節標籤, 章節序號)
     if split_by_chapter == "根據章編號分章輸出(第一章)":
         chapter_blocks = _split_by_chapters(text)
     elif split_by_chapter == "根據字數自編章節輸出(4000字合成一章)":
-        chapter_blocks = _split_by_char_count(text, chars_per_auto_chapter)
+        chapter_blocks = [
+            (s, e, label, idx)
+            for idx, (s, e, label) in enumerate(_split_by_char_count(text, chars_per_auto_chapter), 1)
+        ]
     else:  # "無"：不分章，整篇單一區塊且無章節標籤
-        chapter_blocks = [(0, len(text), "")]
+        chapter_blocks = [(0, len(text), "", 1)]
+
+    # 特殊符號標題：三種模式都生效（欄位空白時 heading_re 是 None，章節維持原樣）
+    heading_re = _build_heading_re(chapter_heading_symbols)
+    if heading_re is not None:
+        chapter_blocks = _split_by_headings(
+            text, chapter_blocks, heading_re,
+            skip_chapter_lines=split_by_chapter == "根據章編號分章輸出(第一章)",
+            movable_ends=split_by_chapter == "根據字數自編章節輸出(4000字合成一章)",
+        )
 
     segments = []
-    for chap_idx, (blk_start, blk_end, chap_label) in enumerate(chapter_blocks, 1):
+    for blk_start, blk_end, chap_label, chap_idx in chapter_blocks:
         block_text = text[blk_start:blk_end]
         for s, e in _compute_segments(block_text, max_chars, split_symbols):
             # 內容全是空白行的段落不列入清單：沒有任何文字可唸，
@@ -718,6 +834,13 @@ class FlowerLoadTextFromFolder:
                 #     避免原文稿多餘的空行干擾 AI 語音。放在 optional 最後面，舊工作流程載入時不會錯位；
                 #     分段仍以原文計算，所以分段位置與檔名類輸出不受影響
                 "remove_blank_lines": ("BOOLEAN", {"default": True, "label_on": "刪除空白行", "label_off": "不刪除（保留空白行）"}),
+                # 15. 特殊符號分章（預設空白＝不額外分章）：
+                #     兩個字一組（開頭符號＋結尾符號），例："【】＜＞"。三種章節模式都生效：
+                #     整行以任一開頭符號開頭、以任一結尾符號結尾，就當成新的一章。
+                #     章名為「第X章_001【標題】」；沒有第X章可依附時（模式「無」）章名就是標題本身
+                #     （見 _split_by_headings）。
+                #     同樣放在 optional 最後面，舊工作流程載入時不會錯位
+                "chapter_heading_symbols": ("STRING", {"default": "", "placeholder": "例：【】＜＞ （兩字一組：開頭符號＋結尾符號；空白＝不額外分章）"}),
             },
         }
 
@@ -732,7 +855,7 @@ class FlowerLoadTextFromFolder:
                                negativeKeyword="", split_by_chapter="根據章編號分章輸出(第一章)",
                                chars_per_auto_chapter=4000, replace_fullwidth_space=True,
                                append_fullwidth_period=True, strip_line_leading_space=True,
-                               remove_blank_lines=True, full_ui=False):
+                               remove_blank_lines=True, chapter_heading_symbols="", full_ui=False):
         # full_ui 不是節點的輸入欄位（ComfyUI 執行時不會傳入），只有 Refresh 按鈕的預覽端點會設為 True：
         # True = 節點上顯示用的清單與內容預覽不縮短（見 _build_list_text 上方的說明）
         base_dir = directory.strip()
@@ -770,6 +893,7 @@ class FlowerLoadTextFromFolder:
                 max_chars_per_segment, split_symbols, split_by_chapter,
                 chars_per_auto_chapter, replace_fullwidth_space,
                 append_fullwidth_period, strip_line_leading_space, remove_blank_lines,
+                chapter_heading_symbols=chapter_heading_symbols,
                 full_ui=full_ui,
             )
 
@@ -819,7 +943,7 @@ class FlowerLoadTextFromFolder:
                              split_by_chapter="根據章編號分章輸出(第一章)",
                              chars_per_auto_chapter=4000, replace_fullwidth_space=True,
                              append_fullwidth_period=True, strip_line_leading_space=True,
-                             remove_blank_lines=True, full_ui=False):
+                             remove_blank_lines=True, chapter_heading_symbols="", full_ui=False):
         """
         分段模式核心邏輯。
 
@@ -842,12 +966,14 @@ class FlowerLoadTextFromFolder:
         virtual_entries = []
 
         # 這一組「目錄＋分段設定」的快取桶。所有會影響分段結果的設定都要放進 key；
-        # 「自編章節字數」只有在字數自編章節模式才有作用，其他模式改它不需要重新分段。
+        # 「自編章節字數」只有在字數自編章節模式才有作用，其他模式改它不需要重新分段；
+        # 「特殊符號」三種模式都有作用（欄位內的空白會被忽略，所以先去掉空白再放進 key）。
         # 只改輸出文字的選項（取代全形空白、補句點等）不影響分段位置，所以不在 key 裡
         cache_bucket = _segment_cache_bucket((
             os.path.abspath(base_dir), max_chars, split_symbols, split_by_chapter,
             chars_per_auto_chapter
             if split_by_chapter == "根據字數自編章節輸出(4000字合成一章)" else None,
+            "".join(chapter_heading_symbols.split()),
         ))
 
         for filename in all_files:
@@ -868,7 +994,8 @@ class FlowerLoadTextFromFolder:
                 segments = cached[1]
             else:
                 segments = _segment_file(
-                    text, max_chars, split_symbols, split_by_chapter, chars_per_auto_chapter)
+                    text, max_chars, split_symbols, split_by_chapter, chars_per_auto_chapter,
+                    chapter_heading_symbols)
                 cache_bucket[filename] = (digest, segments)
 
             total_segs = len(segments)
@@ -1013,6 +1140,7 @@ async def preview_text_segments(request):
             append_fullwidth_period = _qb("append_fullwidth_period", True),
             strip_line_leading_space = _qb("strip_line_leading_space", True),
             remove_blank_lines = _qb("remove_blank_lines", True),
+            chapter_heading_symbols = q.get("chapter_heading_symbols", ""),
             # Refresh 按鈕的結果不會存進 ComfyUI 執行紀錄，所以回傳完整清單與完整內容
             full_ui = True,
         )

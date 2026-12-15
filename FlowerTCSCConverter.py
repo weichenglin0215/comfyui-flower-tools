@@ -58,7 +58,7 @@ class FlowerTCSCConverter:
             Dictionary with UI display and result tuple
         """
         if not HAS_OPENCC:
-            error_msg = "Error: opencc not installed. Please use the Install button below. OPENCC套件尚未安裝，請點擊下方的 Install_btn 按鈕進行安裝。"
+            error_msg = "Error: opencc not installed. Please use the Install button below. OPENCC套件尚未安裝，請點擊下方的「自動偵測並安裝 OPENCC」按鈕進行安裝。"
             return {"ui": {"text": [error_msg]}, "result": ("Error: opencc missing",)}
         
         try:
