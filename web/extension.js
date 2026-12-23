@@ -847,6 +847,167 @@ console.log("🌸🌸🌸 Flower Multiline Prompt Selector: The Final Solution V
         };
     };
 
+    // 🌸Flower Load Images：唯讀的圖片清單框 + Refresh 按鈕
+    // 這些欄位決定「目前是哪一張圖片」，任何一個變動就要重新載入清單與預覽圖
+    const LI_INPUTS = ["directory", "file_type", "sort_mode", "seed", "continuous_processing"];
+
+    // 把文字放進清單框
+    const liShowList = (node, text) => {
+        const fl = node.widgets?.find(w => w.name === "file_list_display");
+        if (!fl) return;
+        fl.value = text;
+        if (fl.inputEl) fl.inputEl.value = text;
+        node.setDirtyCanvas(true);
+    };
+
+    // 在節點最下方顯示指定的圖片；不給檔名則清空
+    const liShowImage = (node, directory, fileName) => {
+        const view = node.__flowerImageView;
+        if (!view) return;
+        const { img, caption } = view;
+        if (!fileName) {
+            img.removeAttribute("src");
+            img.style.display = "none";
+            caption.textContent = "（沒有可顯示的圖片）";
+            return;
+        }
+        img.style.display = "";
+        caption.textContent = fileName;
+        img.onload = () => { caption.textContent = `${fileName}　${img.naturalWidth} × ${img.naturalHeight}`; };
+        img.onerror = () => { caption.textContent = `${fileName}（無法顯示）`; };
+        // t 參數讓瀏覽器每次都重新抓圖：圖片被覆蓋後才不會看到舊的快取
+        const params = new URLSearchParams({ directory, file_name: fileName, t: Date.now() });
+        img.src = api.apiURL(`/flower-tools/view-image?${params.toString()}`);
+    };
+
+    // 依節點目前的欄位值，向後端取得完整清單與對應的圖片
+    const liLoad = async (node) => {
+        // 欄位由其他節點接線輸入時，節點上看到的值不是實際值，等執行後由 onExecuted 顯示
+        if (node.inputs?.some(i => LI_INPUTS.includes(i.name) && i.link != null)) return;
+
+        const params = new URLSearchParams();
+        for (const name of LI_INPUTS) {
+            params.set(name, String(node.widgets.find(w => w.name === name)?.value ?? "").trim());
+        }
+        // 連續切換 seed 時，較早送出的請求可能較晚回來，只採用最後一次的結果
+        const seq = node.__flowerImageSeq = (node.__flowerImageSeq ?? 0) + 1;
+        try {
+            const resp = await api.fetchApi(`/flower-tools/list-images?${params.toString()}`);
+            const data = await resp.json();
+            if (seq !== node.__flowerImageSeq) return;
+            liShowList(node, resp.ok ? data.file_list : data.error);
+            liShowImage(node, params.get("directory"), resp.ok ? data.file_name : null);
+        } catch (e) {
+            console.error("[FlowerLoadImages] 讀取清單失敗：", e);
+            liShowList(node, `讀取清單失敗：${e}`);
+        }
+    };
+
+    // 欄位變動後稍等一下再載入，打字輸入路徑時才不會每個字都送一次請求
+    const liScheduleLoad = (node) => {
+        clearTimeout(node.__flowerImageTimer);
+        node.__flowerImageTimer = setTimeout(() => liLoad(node), 300);
+    };
+
+    const setupLoadImages = (nodeType, nodeName) => {
+        if (nodeType.__flower_li_setup_done) return;
+        nodeType.__flower_li_setup_done = true;
+
+        const onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            if (onNodeCreated) onNodeCreated.apply(this, arguments);
+
+            if (!ComfyWidgets || !ComfyWidgets["STRING"]) return;
+
+            // 圖片清單顯示欄（唯讀）
+            if (!this.widgets.find(w => w.name === "file_list_display")) {
+                const fl = ComfyWidgets["STRING"](this, "file_list_display", ["STRING", { multiline: true }], app).widget;
+                fl.label = "圖片清單 (File List)";
+                fl.value = "";
+                fl.serialize = false;                   // 不儲存到工作流程 JSON
+                (fl.options ??= {}).serialize = false;  // 執行時也不送給伺服器，清單才不會累積在執行紀錄中
+                if (fl.inputEl) {
+                    fl.inputEl.readOnly = true;
+                    fl.inputEl.placeholder = "圖片清單 (File List)：輸入 directory 後顯示";
+                    fl.inputEl.style.opacity = "0.7";
+                }
+            }
+
+            // Refresh 按鈕：資料夾裡的檔案有增減或被覆蓋時，手動重新載入清單與預覽圖
+            if (!this.widgets.find(w => w.name === "li_refresh_btn")) {
+                const rfBtn = this.addWidget("button", "li_refresh_btn", null,
+                    () => liLoad(this), { serialize: false });   // 按鈕的值不需送給伺服器
+                rfBtn.label = "🔄 Refresh File List (重新整理檔案清單)";
+                rfBtn.serialize = false;
+            }
+
+            // 欄位一變動就自動載入（保留原本的 callback）
+            for (const name of LI_INPUTS) {
+                const widget = this.widgets.find(w => w.name === name);
+                if (!widget) continue;
+                const callback = widget.callback;
+                const node = this;
+                widget.callback = function () {
+                    const r = callback?.apply(this, arguments);
+                    liScheduleLoad(node);
+                    return r;
+                };
+            }
+
+            // 只設初始大小，之後交給 ComfyUI 原生系統管理高度
+            this.size = [420, 460];
+        };
+
+        // 開啟已儲存的工作流程（或複製貼上節點）時，欄位值是直接套用的，不會觸發上面的 callback
+        const onConfigure = nodeType.prototype.onConfigure;
+        nodeType.prototype.onConfigure = function () {
+            if (onConfigure) onConfigure.apply(this, arguments);
+            if (this.widgets?.find(w => w.name === "directory")?.value) liScheduleLoad(this);
+        };
+
+        const onExecuted = nodeType.prototype.onExecuted;
+        nodeType.prototype.onExecuted = function (message) {
+            if (onExecuted) onExecuted.apply(this, arguments);
+            // 執行後顯示目前項目附近的清單
+            if (message.file_list) liShowList(this, message.file_list[0]);
+            // 欄位由其他節點接線輸入時，預覽圖以這次實際取用的圖片為準
+            const linked = this.inputs?.some(i => LI_INPUTS.includes(i.name) && i.link != null);
+            if (linked && message.li_preview) liShowImage(this, ...message.li_preview);
+        };
+    };
+
+    // Load Images 節點最下方的預覽圖。要在說明按鈕加完之後才加，才會排在節點的最底部
+    const addImagePreview = (nodeType) => {
+        if (nodeType.__flower_li_preview_setup_done) return;
+        nodeType.__flower_li_preview_setup_done = true;
+
+        const onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const r = onNodeCreated?.apply(this, arguments);
+            if (this.widgets?.find(w => w.name === "image_preview")) return r;
+
+            const root = document.createElement("div");
+            root.style.cssText = "display:flex;flex-direction:column;width:100%;height:100%;overflow:hidden;";
+            const img = document.createElement("img");
+            img.style.cssText = "flex:1;min-height:0;width:100%;object-fit:contain;display:none;";
+            const caption = document.createElement("div");
+            caption.style.cssText = "flex:none;text-align:center;font-size:12px;line-height:18px;color:var(--input-text, #ddd);opacity:0.7;";
+            caption.textContent = "（沒有可顯示的圖片）";
+            root.append(img, caption);
+            this.__flowerImageView = { img, caption };
+
+            // 只給最小高度：節點拉大時，預覽圖跟著原生系統一起變大（不自訂 computeSize）
+            const widget = this.addDOMWidget("image_preview", "flower_image_preview", root, {
+                serialize: false,
+                hideOnZoom: false,
+                getMinHeight: () => 240,
+            });
+            widget.serialize = false;
+            this.setSize([this.size[0], Math.max(this.size[1], 740)]);
+            return r;
+        };
+    };
+
     const setupAudioMerge = (nodeType, nodeName) => {
         // 防重複初始化
         if (nodeType.__flower_am_setup_done) return;
@@ -1856,6 +2017,48 @@ FileNameOut：
 - 每次執行都會重新取得目前時間。`,
         },
 
+        FlowerLoadImages: {
+            title: "🌸Flower Load Images 使用說明",
+            text: `■ 這個節點在做什麼
+指定一個圖片資料夾，依檔名排序編號，每次執行輸出清單中的一張圖片。
+常用來讓工作流程逐張處理整個資料夾的圖片。
+
+■ 基本使用步驟
+1. 在 directory 填入圖片資料夾的絕對路徑。
+2. 清單與節點最下方的預覽圖會自動載入。
+3. seed 填要取用的編號。要逐張處理，把「生成後控制」設為 increment。
+
+■ 欄位說明
+[directory] 圖片資料夾的絕對路徑（例：D:/圖片/素材），不含子資料夾。
+[file_type] 檔案格式（副檔名不分大小寫）。
+  all（預設）：jpg、jpeg、png、webp。
+  jpg：jpg 與 jpeg。　png：只有 png。　webp：只有 webp。
+[sort_mode] 排序方式。
+  字母排序：依檔名字母排列（不分大小寫）。
+  自然排序：數字依大小排列，例如 img2 會排在 img10 之前。
+[seed] 要取第幾張，從 1 開始（1＝清單第一張）；超過總數會從頭循環。
+[control after generate] 每次執行後 seed 怎麼變：
+  fixed 固定、increment 加 1、decrement 減 1、randomize 隨機。
+[continuous_processing] 同一張圖片連續處理幾次，預設 1。
+  設為 k 時：seed 1~k 取第 1 張、k+1~2k 取第 2 張，依此類推。
+圖片清單 (File List)：唯讀，每行「編號：檔名」。執行後超過 60 項時只列出目前項目附近，
+  完整清單請按 Refresh。
+預覽圖（節點最下方）：顯示 seed 目前指到的圖片。改 directory、seed 等欄位會自動更新；
+  資料夾裡的檔案有增減或被覆蓋時，按 Refresh。
+  「生成後控制」設為 increment 時，按下執行後 seed 會先跳到下一號，預覽圖也顯示下一張。
+  欄位由其他節點接線輸入時，執行後才顯示。
+
+■ 輸出
+image：圖片（依照片的 EXIF 方向轉正；透明度不輸出，動畫只取第一格）。
+index：這張圖片在清單中的編號（從 1 開始）。
+file_name：檔名（含副檔名）。
+width / height：圖片的寬度與高度（像素）。
+
+■ 注意
+- 資料夾不存在或沒有符合格式的圖片時，執行會停在這個節點並顯示錯誤。
+- seed 是依清單位置取圖：資料夾增減檔案後，同一個編號可能對到不同圖片。`,
+        },
+
         FlowerLoadTextFromFolder: {
             title: "🌸Flower Load Text From Folder 使用說明",
             text: LTFF_HELP_TEXT,
@@ -1877,6 +2080,8 @@ FileNameOut：
                 setupSplitSentences(nodeType, nodeData.name);
             } else if (nodeData.name === "FlowerLoadTextFromFolder") {
                 setupLoadTextFromFolder(nodeType, nodeData.name);
+            } else if (nodeData.name === "FlowerLoadImages") {
+                setupLoadImages(nodeType, nodeData.name);
             } else if (nodeData.name === "FlowerAudioMerge") {
                 setupAudioMerge(nodeType, nodeData.name);
             } else if (nodeData.name === "FlowerCutSilence") {
@@ -1896,6 +2101,9 @@ FileNameOut：
             // 說明按鈕要在上面各節點的設定之後才加，按鈕才會排在該節點所有欄位的最後面
             const help = NODE_HELP[nodeData.name];
             if (help) addHelpButton(nodeType, help);
+
+            // 預覽圖要排在說明按鈕之後（節點最底部）
+            if (nodeData.name === "FlowerLoadImages") addImagePreview(nodeType);
         },
         nodeCreated(node, app) {
             if (node.comfyClass === "FlowerFileNameCombination") {

@@ -1,5 +1,5 @@
 {
-    "version": "1.20.3",
+    "version": "1.21.0",
     "nodes": [
         "FlowerMultilinePromptSelector",
         "FlowerKeywordReplacer",
@@ -12,6 +12,7 @@
         "FlowerLoadTextFromFolder",
         "FlowerAudioMerge",
         "FlowerCutSilence",
-        "FlowerIntFromLines"
+        "FlowerIntFromLines",
+        "FlowerLoadImages"
     ]
 }
